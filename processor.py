@@ -1,61 +1,69 @@
 import os
 import time
 import logging
-import shutil
+import boto3
 from PIL import Image
+from botocore.exceptions import NoCredentialsError
 
-# 1. Configuration via Environment Variables
-INPUT_DIR = os.getenv("INPUT_DIR", "images/input")
-OUTPUT_DIR = os.getenv("OUTPUT_DIR", "images/output")
-PROCESSED_DIR = os.getenv("PROCESSED_DIR", "images/processed")
-POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "5"))
+# 1. Configuration - Use your bucket name here!
+BUCKET_NAME = os.getenv("BUCKET_NAME", "auto-scaling-project")
+INPUT_PREFIX = "input/"
+OUTPUT_PREFIX = "output/"
+REGION = os.getenv("AWS_REGION", "us-east-1")
 
-# 2. Setup logging to stdout
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-# Ensure directories exist locally
-for d in [INPUT_DIR, OUTPUT_DIR, PROCESSED_DIR]:
-    os.makedirs(d, exist_ok=True)
+# Initialize S3 Client
+s3 = boto3.client('s3', region_name=REGION)
 
-def process_image(filename):
-    input_path = os.path.join(INPUT_DIR, filename)
-    output_path = os.path.join(OUTPUT_DIR, f"processed_{filename}")
-    archive_path = os.path.join(PROCESSED_DIR, filename)
+def process_s3_image(file_key):
+    # Define local temporary paths
+    filename = os.path.basename(file_key)
+    local_input = f"/tmp/{filename}"
+    local_output = f"/tmp/processed_{filename}"
+    output_key = f"{OUTPUT_PREFIX}processed_{filename}"
 
     try:
-        with Image.open(input_path) as img:
-            logging.info(f"Processing: {filename} ({img.size})")
-            
-            # Grayscale + Resize (Maintaining Aspect Ratio)
-            img = img.convert("L")
-            img.thumbnail((800, 800)) 
-            
-            img.save(output_path)
+        # 1. Download from S3
+        s3.download_file(BUCKET_NAME, file_key, local_input)
         
-        # Move original to processed folder so we don't loop
-        shutil.move(input_path, archive_path)
-        logging.info(f"Done. Saved to {output_path} and archived original.")
-        return True
+        # 2. Process with Pillow
+        with Image.open(local_input) as img:
+            logging.info(f"Processing {file_key}...")
+            img = img.convert("L")
+            img.thumbnail((800, 800))
+            img.save(local_output)
+
+        # 3. Upload result to S3
+        s3.upload_file(local_output, BUCKET_NAME, output_key)
+        
+        # 4. Delete original from input/ to avoid infinite loops
+        s3.delete_object(Bucket=BUCKET_NAME, Key=file_key)
+        
+        logging.info(f"Successfully processed and moved {file_key} to {output_key}")
 
     except Exception as e:
-        logging.error(f"Error processing {filename}: {e}")
-        # Move failed files to a 'failed' folder in a real scenario
-        return False
+        logging.error(f"Error handling {file_key}: {e}")
+    finally:
+        # Cleanup /tmp to keep container light
+        for f in [local_input, local_output]:
+            if os.path.exists(f):
+                os.remove(f)
 
 def run_worker():
-    logging.info(f"Worker active. Monitoring {INPUT_DIR} every {POLL_INTERVAL}s...")
-    
+    logging.info(f"Worker connected to S3 Bucket: {BUCKET_NAME}")
     while True:
-        # Scan for images
-        files = [f for f in os.listdir(INPUT_DIR) if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
+        # List objects in the input/ folder
+        response = s3.list_objects_v2(Bucket=BUCKET_NAME, Prefix=INPUT_PREFIX)
         
-        for filename in files:
-            process_image(filename)
+        if 'Contents' in response:
+            for obj in response['Contents']:
+                key = obj['Key']
+                # Ignore the folder itself and only process images
+                if key != INPUT_PREFIX and key.lower().endswith(('.png', '.jpg', '.jpeg')):
+                    process_s3_image(key)
         
-        time.sleep(POLL_INTERVAL)
+        time.sleep(10)
 
 if __name__ == "__main__":
     run_worker()
