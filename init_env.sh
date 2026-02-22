@@ -1,4 +1,4 @@
-# This script ensures your Linux environment is ready
+# This script ensures your local Linux environment is ready
 #!/bin/bash
 
 set -e # Exit on any error
