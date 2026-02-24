@@ -1,4 +1,4 @@
-# Serverless Auto-Scaling Image Processor
+# Serverless Image Pipeline
 
 This project shows how images can be automatically processed using cloud storage and container-based workers. When an image is uploaded to the cloud, Kubernetes runs Docker containers that process it and save the finished result back to storage.
 
