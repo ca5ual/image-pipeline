@@ -1,0 +1,4 @@
+venv/
+init_env.sh
+aws*
+.dockerignore
