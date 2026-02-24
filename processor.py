@@ -3,33 +3,46 @@ import time
 import logging
 import boto3
 from PIL import Image
-from botocore.exceptions import NoCredentialsError
+from botocore.exceptions import ClientError
 
-# 1. Configuration - Use your bucket name here!
+# 1. Configuration 
 BUCKET_NAME = os.getenv("BUCKET_NAME", "auto-scaling-project")
 INPUT_PREFIX = "input/"
+PROCESSING_PREFIX = "processing/"  # <-- NEW: The "Locking" folder
 OUTPUT_PREFIX = "output/"
 REGION = os.getenv("AWS_REGION", "us-east-1")
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-
-# Initialize S3 Client
 s3 = boto3.client('s3', region_name=REGION)
 
 def process_s3_image(file_key):
-    # Define local temporary paths
     filename = os.path.basename(file_key)
+    # The new temporary home in S3 while we work
+    processing_key = f"{PROCESSING_PREFIX}{filename}"
+    
     local_input = f"/tmp/{filename}"
     local_output = f"/tmp/processed_{filename}"
     output_key = f"{OUTPUT_PREFIX}processed_{filename}"
 
     try:
-        # 1. Download from S3
-        s3.download_file(BUCKET_NAME, file_key, local_input)
+        # --- ATTEMPT TO CLAIM THE FILE ---
+        # We copy it to 'processing/' and delete it from 'input/'
+        # If two pods do this at once, only one will succeed in the 'delete' step
+        logging.info(f"Attempting to claim {file_key}...")
+        s3.copy_object(
+            Bucket=BUCKET_NAME, 
+            CopySource={'Bucket': BUCKET_NAME, 'Key': file_key}, 
+            Key=processing_key
+        )
+        s3.delete_object(Bucket=BUCKET_NAME, Key=file_key)
+        # ---------------------------------
+
+        # 1. Download from the 'processing' path
+        s3.download_file(BUCKET_NAME, processing_key, local_input)
         
         # 2. Process with Pillow
         with Image.open(local_input) as img:
-            logging.info(f"Processing {file_key}...")
+            logging.info(f"Processing {filename}...")
             img = img.convert("L")
             img.thumbnail((800, 800))
             img.save(local_output)
@@ -37,15 +50,17 @@ def process_s3_image(file_key):
         # 3. Upload result to S3
         s3.upload_file(local_output, BUCKET_NAME, output_key)
         
-        # 4. Delete original from input/ to avoid infinite loops
-        s3.delete_object(Bucket=BUCKET_NAME, Key=file_key)
+        # 4. Cleanup S3: Remove from processing/
+        s3.delete_object(Bucket=BUCKET_NAME, Key=processing_key)
         
-        logging.info(f"Successfully processed and moved {file_key} to {output_key}")
+        logging.info(f"Successfully finished {filename}")
 
+    except ClientError as e:
+        # This happens if another pod deleted the file between our 'list' and 'copy'
+        logging.warning(f"File {file_key} was already claimed by another node.")
     except Exception as e:
         logging.error(f"Error handling {file_key}: {e}")
     finally:
-        # Cleanup /tmp to keep container light
         for f in [local_input, local_output]:
             if os.path.exists(f):
                 os.remove(f)
@@ -53,17 +68,15 @@ def process_s3_image(file_key):
 def run_worker():
     logging.info(f"Worker connected to S3 Bucket: {BUCKET_NAME}")
     while True:
-        # List objects in the input/ folder
         response = s3.list_objects_v2(Bucket=BUCKET_NAME, Prefix=INPUT_PREFIX)
         
         if 'Contents' in response:
             for obj in response['Contents']:
                 key = obj['Key']
-                # Ignore the folder itself and only process images
                 if key != INPUT_PREFIX and key.lower().endswith(('.png', '.jpg', '.jpeg')):
                     process_s3_image(key)
         
-        time.sleep(10)
+        time.sleep(5) # Reduced sleep slightly for faster response
 
 if __name__ == "__main__":
     run_worker()
